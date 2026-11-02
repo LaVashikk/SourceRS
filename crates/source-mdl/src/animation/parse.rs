@@ -1,43 +1,198 @@
-use super::{Animation, BoneTrack, PositionTrack, RotationTrack, Sequence, ValueStream};
-use crate::cursor::{Reader, i16_at, index};
-use crate::{Quat, Result};
+use super::decode::decode_section;
+use super::{
+    Animation, AnimationFlags, AnimationSection, AutoLayer, AutoLayerFlags, BlendAxis, PoseParameter, Sequence,
+};
+use crate::cursor::{Reader, f32_at, i16_at, i32_at};
+use crate::mdl::Bone;
+use crate::{Error, FileKind, Mdl, Result};
 
-const ANIMATION_SIZE: usize = 100; // mstudioanimdesc_t
-const SEQUENCE_SIZE: usize = 212; // mstudioseqdesc_t
+const ANIMATION_SIZE: usize = 100;      // mstudioanimdesc_t
+const SEQUENCE_SIZE: usize = 212;       // mstudioseqdesc_t
+const POSE_PARAMETER_SIZE: usize = 20;  // mstudioposeparamdesc_t
 
-const RAW_POSITION: u8 = 0x01;
-const RAW_ROTATION: u8 = 0x02;
-const ANIMATED_POSITION: u8 = 0x04;
-const ANIMATED_ROTATION: u8 = 0x08;
-const DELTA: u8 = 0x10;
-const RAW_ROTATION_64: u8 = 0x20;
+const ANI_SIGNATURE: u32 = u32::from_le_bytes(*b"IDAG");
 
-const TRACK_HEADER_SIZE: usize = 4;
-const VALUE_POINTER_SIZE: usize = 6;
-const QUAT48_SIZE: usize = 6;
-const QUAT64_SIZE: usize = 8;
+pub(crate) fn parse_animations(
+    r: Reader<'_>,
+    (count, offset): (i32, i32),
+    bones: &[Bone],
+    blocks: &[usize],
+) -> Result<Vec<Animation>> {
+    r.array(0, offset, count, ANIMATION_SIZE, "animations")?
+        .map(|at| parse_animation(r, at, bones, blocks))
+        .collect()
+}
+
+fn parse_animation(r: Reader<'_>, at: usize, bones: &[Bone], blocks: &[usize]) -> Result<Animation> {
+    let mut c = r.at(at, "animations")?;
+    c.skip(4)?; // baseptr
+
+    let name = c.read_i32()?;
+    let fps = c.read_f32()?;
+    let flags = AnimationFlags::from_bits_retain(c.read_u32()?);
+
+    let frame_count = r.nonnegative(c.read_i32()?, "animation frame count")?;
+    c.skip(32)?; // nummovements, movementindex, ikrulezeroframeindex, unused1[5]
+
+    let block = c.read_i32()?;
+    let index = c.read_i32()?;
+    c.skip(20)?; // numikrules, ikruleindex, animblockikruleindex, numlocalhierarchy, localhierarchyindex
+
+    let section_index = c.read_i32()?;
+    let section_frames = usize::try_from(c.read_i32()?).unwrap_or(0);
+
+    let mut animation = Animation {
+        name: r.string(at, name, "animations")?,
+        fps,
+        flags,
+        frame_count,
+        section_frames,
+        sections: Vec::new(),
+    };
+
+    let frame_anim = flags.contains(AnimationFlags::FRAME_ANIM);
+    if section_frames == 0 {
+        let frames = animation.section_length(0);
+        animation.sections = vec![section(r, at, block, index, frames, bones, blocks, frame_anim)];
+        return Ok(animation);
+    }
+
+    let count = frame_count / section_frames + 2;
+    animation.sections = match r.records::<8>(at, section_index, count, "animation sections") {
+        Ok(entries) => entries
+            .enumerate()
+            .map(|(n, entry)| {
+                let frames = animation.section_length(n);
+                section(r, at, i32_at(entry, 0), i32_at(entry, 4), frames, bones, blocks, frame_anim)
+            })
+            .collect(),
+        Err(_) => vec![AnimationSection::Unsupported("animation section table outside the file".to_string())],
+    };
+    Ok(animation)
+}
+
+impl Animation {
+    /// Frames stored in section `n`, the overlap frame for interpolation included
+    pub(crate) fn section_length(&self, n: usize) -> usize {
+        let last = self.frame_count.saturating_sub(1);
+        if self.section_frames == 0 {
+            return last + 1;
+        }
+        let start = (n * self.section_frames).min(last);
+        let end = ((n + 1) * self.section_frames).min(last);
+        end - start + 1
+    }
+}
+
+/// One `(animblock, animindex)` pair, from the animdesc itself or from its section table
+#[allow(clippy::too_many_arguments)]
+fn section(
+    r: Reader<'_>,
+    animation: usize,
+    block: i32,
+    index: i32,
+    frames: usize,
+    bones: &[Bone],
+    blocks: &[usize],
+    frame_anim: bool,
+) -> AnimationSection {
+    match block {
+        // studio.cpp says "model needs to be recompiled" and plays nothing
+        -1 => AnimationSection::Unsupported("animation block -1, the model needs a recompile".to_string()),
+        0 if index == 0 => AnimationSection::Tracks(Vec::new()),
+        0 => match r
+            .offset(animation, index, "animation data")
+            .and_then(|start| decode_section(r, start, frames, bones, frame_anim))
+        {
+            Ok(tracks) => AnimationSection::Tracks(tracks),
+            Err(_) => AnimationSection::Unsupported("malformed animation data".to_string()),
+        },
+        block => {
+            let start = usize::try_from(block)
+                .ok()
+                .and_then(|block| blocks.get(block))
+                .and_then(|&start| start.checked_add_signed(index as isize));
+            match start {
+                Some(start) => AnimationSection::External(start),
+                None => AnimationSection::Unsupported("animation block outside the block table".to_string()),
+            }
+        }
+    }
+}
+
+impl Mdl {
+    /// Decodes the animation sections stored in the external `.ani` named by [`Mdl::animation_file`].
+    /// A section that fails to decode becomes [`AnimationSection::Unsupported`], only a file that is not an `.ani` at all is an error
+    pub fn load_animation_blocks(&mut self, ani: &[u8]) -> Result<()> {
+        let r = Reader::new(ani, FileKind::Ani);
+        let signature = r.at(0, "header")?.read_u32()?;
+        if signature != ANI_SIGNATURE {
+            return Err(Error::InvalidSignature { file: FileKind::Ani, expected: ANI_SIGNATURE, actual: signature });
+        }
+
+        for animation in &mut self.animations {
+            let frame_anim = animation.flags.contains(AnimationFlags::FRAME_ANIM);
+            for n in 0..animation.sections.len() {
+                let AnimationSection::External(start) = animation.sections[n] else {
+                    continue;
+                };
+                let frames = animation.section_length(n);
+                animation.sections[n] = match decode_section(r, start, frames, &self.bones, frame_anim) {
+                    Ok(tracks) => AnimationSection::Tracks(tracks),
+                    Err(_) => AnimationSection::Unsupported("malformed animation data in the .ani".to_string()),
+                };
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn parse_pose_parameters(r: Reader<'_>, (count, offset): (i32, i32)) -> Result<Vec<PoseParameter>> {
+    r.array(0, offset, count, POSE_PARAMETER_SIZE, "pose parameters")?
+        .map(|at| {
+            let mut c = r.at(at, "pose parameters")?;
+            let name = c.read_i32()?;
+            c.skip(4)?; // flags, "????" says studio.h
+            Ok(PoseParameter {
+                name: r.string(at, name, "pose parameters")?,
+                start: c.read_f32()?,
+                end: c.read_f32()?,
+                loop_range: c.read_f32()?,
+            })
+        })
+        .collect()
+}
+
+/// Counts the sequence fields point into
+#[derive(Clone, Copy)]
+pub(crate) struct SequenceContext {
+    pub(crate) animations: usize,
+    pub(crate) bones: usize,
+    pub(crate) pose_parameters: usize,
+}
 
 pub(crate) fn parse_sequences(
     r: Reader<'_>,
     (count, offset): (i32, i32),
-    animation_count: usize,
+    context: SequenceContext,
 ) -> Result<Vec<Sequence>> {
-    r.array(0, offset, count, SEQUENCE_SIZE, "sequences")?
-        .map(|at| parse_sequence(r, at, animation_count))
+    let records = r.array(0, offset, count, SEQUENCE_SIZE, "sequences")?;
+    let sequence_count = records.len();
+    records
+        .map(|at| parse_sequence(r, at, context, sequence_count))
         .collect()
 }
 
-fn parse_sequence(r: Reader<'_>, at: usize, animation_count: usize) -> Result<Sequence> {
+fn parse_sequence(r: Reader<'_>, at: usize, context: SequenceContext, sequence_count: usize) -> Result<Sequence> {
     let mut c = r.at(at, "sequences")?;
     c.skip(4)?; // baseptr
 
     let name = c.read_i32()?;
     c.skip(4)?; // szactivitynameindex
 
-    let flags = c.read_i32()?;
-    c.skip(40)?; // activity, actweight, numevents, eventindex, bbmin, bbmax
+    let flags = AnimationFlags::from_bits_retain(c.read_u32()?);
+    c.skip(44)?; // activity, actweight, numevents, eventindex, bbmin, bbmax, numblends
 
-    let blend_count = c.read_i32()?;
     let blend_offset = c.read_i32()?;
     c.skip(4)?; // movementindex
 
@@ -45,234 +200,92 @@ fn parse_sequence(r: Reader<'_>, at: usize, animation_count: usize) -> Result<Se
         r.nonnegative(c.read_i32()?, "sequence blend width")?,
         r.nonnegative(c.read_i32()?, "sequence blend height")?,
     ];
+    let parameters = [c.read_i32()?, c.read_i32()?];
+    let starts = [c.read_f32()?, c.read_f32()?];
+    let ends = [c.read_f32()?, c.read_f32()?];
+    c.skip(48)?; // paramparent, fadeintime, fadeouttime, localentrynode, localexitnode, nodeflags, entryphase, exitphase, lastframe, nextseq, pose, numikrules
 
-    // todo todo no idea which one the engine trusts, so the bigger one wins
-    let declared = blend_size[0]
-        .saturating_mul(blend_size[1])
-        .max(blend_count.max(0) as usize);
+    let layer_count = c.read_i32()?;
+    let layer_offset = c.read_i32()?;
+    let weight_offset = c.read_i32()?;
+    let key_offset = c.read_i32()?;
+    c.skip(16)?; // numiklocks, iklockindex, keyvalueindex, keyvaluesize
+    let cycle_parameter = c.read_i32()?;
 
+    // The engine only ever looks at groupsize[0] * groupsize[1] entries (mstudioseqdesc_t::anim), numblends is just along for the ride
+    let grid = blend_size[0].saturating_mul(blend_size[1]);
     let animations = r
-        .records::<2>(at, blend_offset, declared, "sequence blend table")?
-        .map(|entry| {
-            // TODO: smokestack.mdl has a blend entry past the animation count and dies right here, taking its geometry with it
-            // Same deal as broken tracks: this should cost the sequence, NOT the whole model
-            index(i16_at(entry, 0), animation_count, "sequence blend entry")
+        .records::<2>(at, blend_offset, grid, "sequence blend table")?
+        // smokestack.mdl points a blend entry past the animation count, pLocalAnimdesc quietly plays animation 0 instead
+        .map(|entry| index_or_zero(i16_at(entry, 0), context.animations))
+        .collect();
+
+    let pose_parameter = |value: i32| usize::try_from(value).ok().filter(|&index| index < context.pose_parameters);
+    let blend_axes = [0, 1].map(|axis| {
+        Some(BlendAxis {
+            parameter: pose_parameter(parameters[axis])?,
+            start: starts[axis],
+            end: ends[axis],
+            keys: if key_offset == 0 {
+                Vec::new()
+            } else {
+                // Keys of the second axis start after groupsize[0] floats, poseKey(iParam, iAnim) in studio.h
+                let skip = if axis == 0 { 0 } else { blend_size[0] * 4 };
+                floats(r, at, key_offset.saturating_add(skip as i32), blend_size[axis], "sequence pose keys")
+                    .unwrap_or_default()
+            },
         })
-        .collect::<Result<_>>()?;
+    });
 
-    Ok(Sequence { name: r.string(at, name, "sequences")?, flags, animations, blend_size })
-}
-
-pub(crate) fn parse_animations(
-    r: Reader<'_>,
-    (count, offset): (i32, i32),
-    bone_count: usize,
-) -> Result<Vec<Animation>> {
-    r.array(0, offset, count, ANIMATION_SIZE, "animations")?
-        .map(|at| parse_animation(r, at, bone_count))
-        .collect()
-}
-
-fn parse_animation(r: Reader<'_>, at: usize, bone_count: usize) -> Result<Animation> {
-    let mut c = r.at(at, "animations")?;
-    c.skip(4)?; // baseptr
-
-    let name = c.read_i32()?;
-    let fps = c.read_f32()?;
-    c.skip(4)?; // flags
-
-    let frame_count = r.nonnegative(c.read_i32()?, "animation frame count")?;
-    c.skip(32)?; // nummovements, movementindex, unused1[6]
-
-    let block = c.read_i32()?;
-    let track_offset = c.read_i32()?;
-    c.skip(20)?; // numikrules, ikruleindex, animblockikruleindex, numlocalhierarchy, localhierarchyindex
-
-    let section_index = c.read_i32()?;
-
-    let (tracks, unsupported) = if block != 0 {
-        (Vec::new(), Some("animation data stored in an external .ani block"))
-    } else if section_index != 0 {
-        (Vec::new(), Some("sectioned animation data"))
-    } else {
-        match parse_tracks(r, at, track_offset, frame_count, bone_count) {
-            Ok(tracks) => (tracks, None),
-            // todo: bruh, every single animation of ballbot_animations.mdl (212/212) and container_ride/* lands here
-            // Track bones point way past the bone count, so we're misreading some Portal 2 layout prob?
-            // or this one broken from beta?
-            Err(_) => (Vec::new(), Some("malformed animation tracks")),
-        }
+    let bone_weights = match weight_offset {
+        0 => vec![1.0; context.bones],
+        offset => floats(r, at, offset, context.bones, "sequence bone weights").unwrap_or_else(|_| vec![1.0; context.bones]),
     };
 
-    Ok(Animation {
-        name: r.string(at, name, "animations")?,
-        fps,
-        frame_count,
-        tracks,
-        unsupported,
+    let auto_layers = usize::try_from(layer_count)
+        .ok()
+        .and_then(|count| r.records::<24>(at, layer_offset, count, "sequence auto layers").ok())
+        .map(|records| {
+            records
+                .filter_map(|record| {
+                    let sequence = usize::try_from(i16_at(record, 0))
+                        .ok()
+                        .filter(|&index| index < sequence_count)?;
+                    Some(AutoLayer {
+                        sequence,
+                        parameter: pose_parameter(i32::from(i16_at(record, 2))),
+                        flags: AutoLayerFlags::from_bits_retain(i32_at(record, 4) as u32),
+                        start: f32_at(record, 8),
+                        peak: f32_at(record, 12),
+                        tail: f32_at(record, 16),
+                        end: f32_at(record, 20),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(Sequence {
+        name: r.string(at, name, "sequences")?,
+        flags,
+        animations,
+        blend_size,
+        blend_axes,
+        bone_weights,
+        auto_layers,
+        cycle_parameter: if flags.contains(AnimationFlags::CYCLE_POSE) { pose_parameter(cycle_parameter) } else { None },
     })
 }
 
-fn parse_tracks(
-    r: Reader<'_>,
-    base: usize,
-    relative: i32,
-    frame_count: usize,
-    bone_count: usize,
-) -> Result<Vec<BoneTrack>> {
-    if relative == 0 || bone_count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut position = r.offset(base, relative, "animation tracks")?;
-    let mut tracks = Vec::new();
-
-    // Tracks are a linked list of relative `next` offsets, 0 ends it
-    // One track per bone max, otherwise a corrupt `next` loops us forever
-    for _ in 0..bone_count {
-        let mut c = r.at(position, "animation tracks")?;
-        let bone_raw = c.read_u8()?;
-        // studiomdl's homemade "end of list" for models collapsed to a single bone
-        if bone_raw == 0xff {
-            break;
-        }
-        let flags = c.read_u8()?;
-        let next = c.read_i16()?;
-        let bone = index(bone_raw, bone_count, "animation track bone")?;
-
-        let data = position + TRACK_HEADER_SIZE;
-        tracks.push(BoneTrack {
-            bone,
-            delta: flags & DELTA != 0,
-            rotation: read_rotation(r, data, flags, frame_count)?,
-            position: read_position(r, data, flags, frame_count)?,
-        });
-
-        if next == 0 {
-            break;
-        }
-
-        position = r.offset(position, i32::from(next), "animation track chain")?;
-    }
-    Ok(tracks)
+fn floats(r: Reader<'_>, base: usize, relative: i32, count: usize, context: &'static str) -> Result<Vec<f32>> {
+    Ok(r.records::<4>(base, relative, count, context)?
+        .map(|value| f32_at(value, 0))
+        .collect())
 }
 
-fn read_rotation(r: Reader<'_>, data: usize, flags: u8, frame_count: usize) -> Result<RotationTrack> {
-    if flags & ANIMATED_ROTATION != 0 {
-        return Ok(RotationTrack::Animated(read_streams(r, data, frame_count)?));
-    }
-
-    if flags & RAW_ROTATION != 0 {
-        let mut c = r.at(data, "animation tracks")?;
-        return Ok(RotationTrack::Constant(quat48(&[c.read_u16()?, c.read_u16()?, c.read_u16()?])));
-    }
-
-    if flags & RAW_ROTATION_64 != 0 {
-        let mut c = r.at(data, "animation tracks")?;
-        let low = c.read_u32()?;
-        let high = c.read_u32()?;
-        return Ok(RotationTrack::Constant(quat64(u64::from(low) | (u64::from(high) << 32))));
-    }
-
-    Ok(RotationTrack::Rest)
-}
-
-fn read_position(r: Reader<'_>, data: usize, flags: u8, frame_count: usize) -> Result<PositionTrack> {
-    if flags & ANIMATED_POSITION != 0 {
-        // Both animated: the rotation's value pointers come first, position ones after them
-        let offset = data + usize::from(flags & ANIMATED_ROTATION != 0) * VALUE_POINTER_SIZE;
-        return Ok(PositionTrack::Animated(read_streams(r, offset, frame_count)?));
-    }
-
-    if flags & RAW_POSITION != 0 {
-        // Vector48 sits right after the constant rotation, if there is one
-        let offset = data
-            + usize::from(flags & RAW_ROTATION != 0) * QUAT48_SIZE
-            + usize::from(flags & RAW_ROTATION_64 != 0) * QUAT64_SIZE;
-        let mut c = r.at(offset, "animation tracks")?;
-        return Ok(PositionTrack::Constant([f16(c.read_u16()?), f16(c.read_u16()?), f16(c.read_u16()?)]));
-    }
-
-    Ok(PositionTrack::Rest)
-}
-
-/// Three `mstudioanimvalue_t` streams, addressed by offsets relative to the pointer block
-fn read_streams(r: Reader<'_>, base: usize, frame_count: usize) -> Result<[ValueStream; 3]> {
-    let mut c = r.at(base, "animation values")?;
-    let offsets = [c.read_i16()?, c.read_i16()?, c.read_i16()?];
-
-    let mut streams = [ValueStream::default(), ValueStream::default(), ValueStream::default()];
-    for (axis, relative) in offsets.into_iter().enumerate() {
-        if relative <= 0 {
-            continue;
-        }
-        let start = r.offset(base, i32::from(relative), "animation values")?;
-        streams[axis] = read_stream(r, start, frame_count)?;
-    }
-
-    Ok(streams)
-}
-
-fn read_stream(r: Reader<'_>, start: usize, frame_count: usize) -> Result<ValueStream> {
-    let mut c = r.at(start, "animation values")?;
-    let mut words = Vec::new();
-    let mut covered = 0usize;
-
-    while covered < frame_count {
-        let header = c.read_i16()?;
-        let valid = usize::from(header.to_le_bytes()[0]);
-        let total = usize::from(header.to_le_bytes()[1]);
-        if total == 0 {
-            return Err(r.invalid(
-                "animation value block",
-                header,
-                "a block has to cover at least one frame",
-            ));
-        }
-
-        words.push(header);
-        for _ in 0..valid {
-            words.push(c.read_i16()?);
-        }
-        covered += total;
-    }
-    Ok(ValueStream { words })
-}
-
-/// 16 bits per axis, `w` rebuilt from the norm and the sign bit packed into `z`
-fn quat48(raw: &[u16; 3]) -> Quat {
-    let x = (f32::from(raw[0]) - 32768.0) / 32768.0;
-    let y = (f32::from(raw[1]) - 32768.0) / 32768.0;
-    let z = (f32::from(raw[2] & 0x7fff) - 16384.0) / 16384.0;
-    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
-    let w = if raw[2] & 0x8000 != 0 { -w } else { w };
-    [x, y, z, w]
-}
-
-/// 21 bits per axis and one sign bit for `w`
-fn quat64(raw: u64) -> Quat {
-    // 1048576.5, not .0: that's what Quaternion64 in compressed_vector.h multiplies by the inverse of, don't ask
-    let axis = |shift: u32| (((raw >> shift) & 0x1f_ffff) as i32 - 1_048_576) as f32 * (1.0 / 1_048_576.5);
-    let (x, y, z) = (axis(0), axis(21), axis(42));
-    let w = (1.0 - x * x - y * y - z * z).max(0.0).sqrt();
-    let w = if raw >> 63 != 0 { -w } else { w };
-    [x, y, z, w]
-}
-
-/// Source's `float16`, used for `Vector48`: IEEE half, except infinity reads as ±65504 and NaN as 0
-fn f16(bits: u16) -> f32 {
-    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let exponent = i32::from((bits >> 10) & 0x1f);
-    let mantissa = f32::from(bits & 0x03ff);
-    match exponent {
-        0 => sign * mantissa * 2.0f32.powi(-24),
-        // Convert16bitFloatTo32bits clamps instead of keeping inf/NaN, so a broken position stays finite
-        31 => {
-            if mantissa == 0.0 {
-                sign * 65504.0
-            } else {
-                0.0
-            }
-        }
-        _ => sign * (1.0 + mantissa / 1024.0) * 2.0f32.powi(exponent - 15),
-    }
+fn index_or_zero(value: i16, count: usize) -> usize {
+    usize::try_from(value)
+        .ok()
+        .filter(|&index| index < count)
+        .unwrap_or(0)
 }

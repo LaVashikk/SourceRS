@@ -11,6 +11,8 @@ pub enum FileKind {
     Mdl,
     Vvd,
     Vtx,
+    /// Animation blocks loaded on demand, `models/*.ani`
+    Ani,
 }
 
 impl std::fmt::Display for FileKind {
@@ -19,6 +21,7 @@ impl std::fmt::Display for FileKind {
             Self::Mdl => "MDL",
             Self::Vvd => "VVD",
             Self::Vtx => "VTX",
+            Self::Ani => "ANI",
         })
     }
 }

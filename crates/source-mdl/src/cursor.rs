@@ -63,10 +63,17 @@ impl<'a> Reader<'a> {
         context: &'static str,
     ) -> Result<impl ExactSizeIterator<Item = &'a [u8; N]>> {
         let span = self.span(base, relative, count, N, context)?;
-        // todo: cool comm here later
         Ok(self.bytes[span]
             .chunks_exact(N)
             .map(|record| record.try_into().unwrap()))
+    }
+
+    /// `length` raw bytes at an absolute `offset`
+    pub(crate) fn bytes(self, offset: usize, length: usize, context: &'static str) -> Result<&'a [u8]> {
+        match offset.checked_add(length) {
+            Some(end) if end <= self.bytes.len() => Ok(&self.bytes[offset..end]),
+            end => Err(self.out_of_bounds(context, offset, end.unwrap_or(usize::MAX))),
+        }
     }
 
     fn span(
@@ -177,6 +184,11 @@ pub(crate) fn u16_at(record: &[u8], at: usize) -> u16 {
 #[inline]
 pub(crate) fn i16_at(record: &[u8], at: usize) -> i16 {
     i16::from_le_bytes([record[at], record[at + 1]])
+}
+
+#[inline]
+pub(crate) fn i32_at(record: &[u8], at: usize) -> i32 {
+    i32::from_le_bytes([record[at], record[at + 1], record[at + 2], record[at + 3]])
 }
 
 #[inline]

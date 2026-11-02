@@ -31,26 +31,29 @@ pub struct StudioModel {
 
 impl StudioModel {
     pub fn from_bytes(mdl: &[u8], vvd: &[u8], vtx: &[u8]) -> Result<Self> {
-        let mdl = Mdl::from_bytes(mdl)?;
+        Self::from_parts(Mdl::from_bytes(mdl)?, vvd, vtx)
+    }
+
+    pub(crate) fn from_parts(mdl: Mdl, vvd: &[u8], vtx: &[u8]) -> Result<Self> {
         let vvd = Vvd::from_bytes(vvd)?;
         let vtx = Vtx::from_bytes(vtx, mdl.header.version)?;
         validate::validate(&mdl, &vvd, &vtx)?;
         Ok(Self { mdl, vvd, vtx })
     }
 
-    /// Reads an `.mdl` and the `.vvd` and `.vtx` next to it.
+    /// Reads an `.mdl` and the `.vvd`, `.vtx` and `.ani` next to it.
     /// Companion names are matched ignoring ASCII case, models made on Windows often ship them with different casing
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mdl = path.as_ref();
-        let companion = |extension: &str| sibling(&mdl.with_extension(extension));
-        let vvd = companion("vvd").unwrap_or_else(|| mdl.with_extension("vvd"));
+        let path = path.as_ref();
+        let companion = |extension: &str| sibling(&path.with_extension(extension));
+        let vvd = companion("vvd").unwrap_or_else(|| path.with_extension("vvd"));
         let vtx = VTX_EXTENSIONS
             .iter()
             .find_map(|extension| companion(extension))
-            .unwrap_or_else(|| mdl.with_extension(VTX_EXTENSIONS[0]));
+            .unwrap_or_else(|| path.with_extension(VTX_EXTENSIONS[0]));
 
         let read = |path: &Path| fs::read(path).map_err(|source| Error::io(path, source));
-        Self::from_bytes(&read(mdl)?, &read(&vvd)?, &read(&vtx)?)
+        Self::from_parts(Mdl::open(path)?, &read(&vvd)?, &read(&vtx)?)
     }
 
     pub const fn mdl(&self) -> &Mdl {
@@ -63,6 +66,16 @@ impl StudioModel {
 
     pub const fn vtx(&self) -> &Vtx {
         &self.vtx
+    }
+
+    /// [`Mdl::load_animation_blocks`] on the model's MDL
+    pub fn load_animation_blocks(&mut self, ani: &[u8]) -> Result<()> {
+        self.mdl.load_animation_blocks(ani)
+    }
+
+    /// [`Mdl::include`] on the model's MDL, which only touches animation data
+    pub fn include(&mut self, other: Mdl) {
+        self.mdl.include(other);
     }
 
     /// Materials of the selected meshes, in the order [`Self::geometry`] returns the meshes
@@ -90,7 +103,7 @@ impl StudioModel {
 }
 
 /// `path` if it exists, otherwise a file next to it whose name differs only in ASCII case
-fn sibling(path: &Path) -> Option<PathBuf> {
+pub(crate) fn sibling(path: &Path) -> Option<PathBuf> {
     if path.is_file() {
         return Some(path.to_path_buf());
     }

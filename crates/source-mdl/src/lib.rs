@@ -16,7 +16,7 @@ pub mod mdl;
 pub mod vtx;
 pub mod vvd;
 
-pub use animation::Pose;
+pub use animation::{BoneTransform, Pose};
 pub use error::{Error, FileKind, Result};
 pub use mdl::Mdl;
 pub use studio::{Geometry, GeometryMesh, GeometryOptions, MaterialReference, StudioModel};

@@ -8,8 +8,9 @@ use std::path::Path;
 
 use bitflags::bitflags;
 
-use crate::animation::{self, Animation, Sequence};
-use crate::cursor::Reader;
+use crate::animation::{self, Animation, PoseParameter, Sequence};
+use crate::cursor::{Reader, i32_at};
+use crate::studio::sibling;
 use crate::{Error, FileKind, Result, Vec3};
 
 pub use model::{BodyPart, Material, Mesh, Model};
@@ -71,6 +72,12 @@ pub struct Mdl {
     pub hitbox_sets: Vec<HitboxSet>,
     pub animations: Vec<Animation>,
     pub sequences: Vec<Sequence>,
+    pub pose_parameters: Vec<PoseParameter>,
+    /// `$includemodel` paths relative to the game directory (`models/...`), see [`Mdl::include`]
+    pub include_models: Vec<String>,
+    /// Path of the `.ani` holding external animation blocks relative to the game directory, empty when there is none.
+    /// See [`Mdl::load_animation_blocks`]
+    pub animation_file: String,
     pub materials: Vec<Material>,
     /// `$cdmaterials` directories, searched in order
     pub material_directories: Vec<String>,
@@ -134,12 +141,30 @@ impl Mdl {
         let skins = (c.read_i32()?, c.read_i32()?);
         let body_parts = (c.read_i32()?, c.read_i32()?);
 
+        let mut c = r.at(300, "header")?;
+        let pose_parameters = (c.read_i32()?, c.read_i32()?);
+        c.skip(28)?; // surfacepropindex, keyvalueindex, keyvaluesize, numlocalikautoplaylocks, localikautoplaylockindex, mass, contents
+        let include_models = (c.read_i32()?, c.read_i32()?);
+        c.skip(4)?; // unused_virtualModel
+        let animation_file = c.read_i32()?;
+        let animation_blocks = (c.read_i32()?, c.read_i32()?);
+
         let controller_count = r.nonnegative(bone_controllers.0, "bone controllers")?;
         let bones = skeleton::parse_bones(r, bones, controller_count)?;
         let bone_controllers = skeleton::parse_bone_controllers(r, bone_controllers, bones.len())?;
         let hitbox_sets = skeleton::parse_hitbox_sets(r, hitbox_sets, bones.len())?;
-        let animations = animation::parse_animations(r, animations, bones.len())?;
-        let sequences = animation::parse_sequences(r, sequences, animations.len())?;
+        let pose_parameters = animation::parse_pose_parameters(r, pose_parameters)?;
+        let blocks = parse_animation_blocks(r, animation_blocks);
+        let animations = animation::parse_animations(r, animations, &bones, &blocks)?;
+        let sequences = animation::parse_sequences(
+            r,
+            sequences,
+            animation::SequenceContext {
+                animations: animations.len(),
+                bones: bones.len(),
+                pose_parameters: pose_parameters.len(),
+            },
+        )?;
         let materials = model::parse_materials(r, materials)?;
         let material_directories = model::parse_material_directories(r, material_directories)?;
         let skins = model::parse_skins(r, skins, skin_reference_count, materials.len())?;
@@ -152,6 +177,11 @@ impl Mdl {
             hitbox_sets,
             animations,
             sequences,
+            pose_parameters,
+            include_models: parse_include_models(r, include_models),
+            animation_file: r
+                .string(0, animation_file, "header")
+                .unwrap_or_default(),
             materials,
             material_directories,
             skins,
@@ -159,10 +189,22 @@ impl Mdl {
         })
     }
 
+    /// Reads an `.mdl`, and the `.ani` next to it when the model declares one.
+    /// `$includemodel`s are left alone, they live under the game directory, see [`Mdl::include`]
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let bytes = fs::read(path).map_err(|source| Error::io(path, source))?;
-        Self::from_bytes(&bytes)
+        let read = |path: &Path| fs::read(path).map_err(|source| Error::io(path, source));
+        let mut mdl = Self::from_bytes(&read(path)?)?;
+
+        // todo EXP SHIT: studiomdl names the .ani after the model, so it sits right next to it whatever the game path says
+        let ani = Path::new(&mdl.animation_file.replace('\\', "/"))
+            .file_name()
+            .and_then(|name| sibling(&path.with_file_name(name)));
+        if let Some(ani) = ani {
+            mdl.load_animation_blocks(&read(&ani)?)?;
+        }
+
+        Ok(mdl)
     }
 
     /// Index of the sequence with this name, compared case-insensitively
@@ -170,6 +212,21 @@ impl Mdl {
         self.sequences
             .iter()
             .position(|sequence| sequence.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Index of the pose parameter with this name, compared case-insensitively
+    pub fn pose_parameter_by_name(&self, name: &str) -> Option<usize> {
+        self.pose_parameters
+            .iter()
+            .position(|parameter| parameter.name.eq_ignore_ascii_case(name))
+    }
+
+    /// The value every pose parameter starts at, in QC units, ready to tweak and pass to [`crate::Pose::accumulate`]
+    pub fn default_pose_parameters(&self) -> Vec<f32> {
+        self.pose_parameters
+            .iter()
+            .map(PoseParameter::default_value)
+            .collect()
     }
 
     /// Index into `materials` for a mesh material slot in skin family `skin`
@@ -202,6 +259,36 @@ impl Mdl {
             .map(|directory| material_path(directory, &material.name))
             .collect())
     }
+}
+
+/// `datastart` of every `mstudioanimblock_t`, block 0 is the MDL itself and unused
+fn parse_animation_blocks(r: Reader<'_>, (count, offset): (i32, i32)) -> Vec<usize> {
+    let Ok(count) = usize::try_from(count) else {
+        return Vec::new();
+    };
+
+    r.records::<8>(0, offset, count, "animation blocks")
+        .map(|blocks| {
+            blocks
+                .map(|block| usize::try_from(i32_at(block, 0)).unwrap_or(usize::MAX))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `mstudiomodelgroup_t` is a label and a name, both relative to the record
+fn parse_include_models(r: Reader<'_>, (count, offset): (i32, i32)) -> Vec<String> {
+    let Ok(records) = r.array(0, offset, count, 8, "include models") else {
+        return Vec::new();
+    };
+
+    records
+        .filter_map(|at| {
+            let name = r.at(at + 4, "include models").ok()?.read_i32().ok()?;
+            r.string(at, name, "include models").ok()
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
 }
 
 /// Lowercase, forward slashes, no leading slash; `directory` may be empty

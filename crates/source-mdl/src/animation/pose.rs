@@ -1,167 +1,269 @@
-use super::{Animation, PositionTrack, RotationTrack};
-use crate::{Error, FileKind, Mat3x4, Mdl, Quat, Result, Vec3};
+use super::blend::{calc_pose_single, parameter_value, simple_spline};
+use super::math;
+use super::{AnimationFlags, AutoLayerFlags, Sequence};
+use crate::mdl::Bone;
+use crate::{Mat3x4, Mdl, Quat, Vec3};
 
-/// Where every bone sits, in model space
-#[derive(Debug, Clone, PartialEq)]
+/// Auto layers can point back at their own sequence and studiomdl doesn't stop that, so recursion stops here
+const MAX_LAYER_DEPTH: usize = 8;
+
+/// A bone relative to its parent
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoneTransform {
+    pub position: Vec3,
+    pub rotation: Quat,
+}
+
+impl BoneTransform {
+    pub(crate) const IDENTITY: Self = Self { position: [0.0; 3], rotation: math::IDENTITY_QUAT };
+
+    pub(crate) fn rest(bone: &Bone) -> Self {
+        Self { position: bone.position, rotation: bone.rotation_quat }
+    }
+}
+
+/// Where every bone sits relative to its parent, built up like the engine's `AccumulatePose`
+///
+/// Keep one `Pose` per model instance and [`Pose::reset`] it every frame:
+/// blending reuses buffers the pose keeps around, so a playing model stops allocating after its first frame
+#[derive(Debug, Clone, Default)]
 pub struct Pose {
-    /// One matrix per bone
-    pub world: Vec<Mat3x4>,
+    /// Same order as [`Mdl::bones`]
+    pub bones: Vec<BoneTransform>,
+    spare: Spare,
+}
+
+impl PartialEq for Pose {
+    fn eq(&self, other: &Self) -> bool {
+        self.bones == other.bones
+    }
 }
 
 impl Pose {
     /// The skeleton as authored, with no animation applied
     pub fn rest(mdl: &Mdl) -> Self {
-        Self { world: build(mdl, |_| (None, None)) }
+        let mut pose = Self::default();
+        pose.reset(mdl);
+        pose
     }
 
-    /// One frame of a sequence. Only the first animation of its blend grid is sampled
-    pub fn from_sequence(mdl: &Mdl, sequence: usize, frame: usize) -> Result<Self> {
-        // todo: delta sequences (STUDIO_DELTA, 0x4) get built as an absolute pose here, which is garbage
-        // Either reject them or stack them on top of the rest pose
-        let sequence =
-            mdl.sequences
-                .get(sequence)
-                .ok_or(Error::index("sequence", sequence, mdl.sequences.len()))?;
-
-        // todo for now: no blending, we just grab the first animation of the grid. idk slop this part and be happy
-        let Some(&index) = sequence.animations.first() else {
-            return Ok(Self::rest(mdl));
-        };
-
-        let animation = mdl.animations.get(index).ok_or(Error::index(
-            "sequence animation",
-            index,
-            mdl.animations.len(),
-        ))?;
-
-        if let Some(feature) = animation.unsupported {
-            return Err(Error::UnsupportedFeature { file: FileKind::Mdl, feature });
-        }
-
-        if frame >= animation.frame_count {
-            return Err(Error::index("animation frame", frame, animation.frame_count));
-        }
-
-        Ok(Self { world: build(mdl, |bone| sample(mdl, animation, bone, frame)) })
+    /// Back to the rest pose, in place
+    pub fn reset(&mut self, mdl: &Mdl) {
+        self.bones.clear();
+        self.bones.extend(mdl.bones.iter().map(BoneTransform::rest));
     }
 
-    /// Per-bone `world * poseToBone` matrices for [`crate::GeometryOptions::skinning`]
-    /// VVD vertices are in model space, so at rest these are identities
-    pub fn skinning(&self, mdl: &Mdl) -> Vec<Mat3x4> {
-        mdl.bones
-            .iter()
-            .enumerate()
-            .map(|(index, bone)| match self.world.get(index) {
-                Some(world) => concat(*world, bone.pose_to_bone),
-                None => IDENTITY,
-            })
-            .collect()
+    /// The rest pose with one sequence played over it at full weight
+    pub fn from_sequence(mdl: &Mdl, sequence: usize, cycle: f32, parameters: &[f32]) -> Self {
+        let mut pose = Self::rest(mdl);
+        pose.accumulate(mdl, sequence, cycle, 1.0, parameters);
+        pose
     }
-}
 
-const IDENTITY: Mat3x4 = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
+    /// Plays `sequence` over the current pose, the engine's `AccumulatePose`
+    ///
+    /// A regular sequence blends in by `weight`, a delta sequence adds `weight` of itself on top, so crossfades and gestures are just more calls.
+    /// `cycle` runs 0..1 over the sequence: looping ones wrap anything outside, the rest clamp, so `seconds * Mdl::cycle_rate` works as is.
+    /// `parameters` are pose parameter values in QC units, indexed like [`Mdl::pose_parameters`]; missing ones take their default, `&[]` is fine.
+    /// An unknown sequence or animation data that is not loaded leaves the pose as it was
+    pub fn accumulate(&mut self, mdl: &Mdl, sequence: usize, cycle: f32, weight: f32, parameters: &[f32]) {
+        accumulate(mdl, &mut self.bones, &mut self.spare, sequence, cycle, weight, parameters, 0);
+    }
 
-/// Single pass in file order; studiomdl writes parents before their children
-fn build(mdl: &Mdl, mut override_for: impl FnMut(usize) -> (Option<Quat>, Option<Vec3>)) -> Vec<Mat3x4> {
-    let mut world: Vec<Mat3x4> = Vec::with_capacity(mdl.bones.len());
-
-    for (index, bone) in mdl.bones.iter().enumerate() {
-        let (rotation, position) = override_for(index);
-        let local = compose(rotation.unwrap_or(bone.rotation_quat), position.unwrap_or(bone.position));
-        let matrix = match bone.parent {
-            Some(parent) => match world.get(parent) {
-                Some(parent) => concat(*parent, local),
+    /// Model-space matrix of every bone into `out`, one per bone in [`Mdl::bones`]
+    pub fn world_into(&self, mdl: &Mdl, out: &mut [Mat3x4]) {
+        // Single pass in file order; studiomdl writes parents before their children
+        for (index, bone) in mdl.bones.iter().enumerate().take(out.len()) {
+            let transform = self
+                .bones
+                .get(index)
+                .copied()
+                .unwrap_or_else(|| BoneTransform::rest(bone));
+            let local = math::compose(transform.rotation, transform.position);
+            out[index] = match bone.parent {
+                Some(parent) if parent < index => math::concat(out[parent], local),
                 // Parent after its child? studiomdl never writes that, but if some tool does, the bone just becomes a root
-                None => local,
-            },
-            None => local,
-        };
-        world.push(matrix);
+                _ => local,
+            };
+        }
     }
-    world
-}
 
-/// Rotation and position of one bone at `frame`; `None` keeps the rest value
-fn sample(mdl: &Mdl, animation: &Animation, bone: usize, frame: usize) -> (Option<Quat>, Option<Vec3>) {
-    // todo: this code smells like shit.. fix it
-    let Some(track) = animation
-        .tracks
-        .iter()
-        .find(|track| track.bone == bone)
-    else {
-        return (None, None);
-    };
-
-    let Some(rest) = mdl.bones.get(bone) else {
-        return (None, None);
-    };
-
-    let rotation = match &track.rotation {
-        RotationTrack::Rest => None,
-        // Careful: a constant quaternion is absolute even on a delta track, only animated values are deltas
-        RotationTrack::Constant(quat) => Some(*quat),
-        RotationTrack::Animated(streams) => {
-            let scale = rest.rotation_scale;
-            let base = if track.delta { [0.0; 3] } else { rest.rotation_euler };
-            Some(euler_to_quat([
-                base[0] + streams[0].at(frame) * scale[0],
-                base[1] + streams[1].at(frame) * scale[1],
-                base[2] + streams[2].at(frame) * scale[2],
-            ]))
+    /// `world * poseToBone` for every bone into `out`, what skinning wants: GPU bone palettes or [`crate::GeometryOptions::skinning`].
+    /// VVD vertices are in model space, so at rest these are identities
+    pub fn skinning_into(&self, mdl: &Mdl, out: &mut [Mat3x4]) {
+        self.world_into(mdl, out);
+        for (matrix, bone) in out.iter_mut().zip(&mdl.bones) {
+            *matrix = math::concat(*matrix, bone.pose_to_bone);
         }
-    };
-
-    let position = match &track.position {
-        PositionTrack::Rest => None,
-        PositionTrack::Constant(vec) => Some(*vec),
-        PositionTrack::Animated(streams) => {
-            let scale = rest.position_scale;
-            let base = if track.delta { [0.0; 3] } else { rest.position };
-            Some([
-                base[0] + streams[0].at(frame) * scale[0],
-                base[1] + streams[1].at(frame) * scale[1],
-                base[2] + streams[2].at(frame) * scale[2],
-            ])
-        }
-    };
-
-    (rotation, position)
-}
-
-fn compose(quat: Quat, position: Vec3) -> Mat3x4 {
-    let [x, y, z, w] = quat;
-    [
-        [1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y - z * w), 2.0 * (x * z + y * w), position[0]],
-        [2.0 * (x * y + z * w), 1.0 - 2.0 * (x * x + z * z), 2.0 * (y * z - x * w), position[1]],
-        [2.0 * (x * z - y * w), 2.0 * (y * z + x * w), 1.0 - 2.0 * (x * x + y * y), position[2]],
-    ]
-}
-
-fn concat(outer: Mat3x4, inner: Mat3x4) -> Mat3x4 {
-    let mut out = [[0.0f32; 4]; 3];
-    for row in 0..3 {
-        for column in 0..3 {
-            out[row][column] = (0..3)
-                .map(|k| outer[row][k] * inner[k][column])
-                .sum();
-        }
-        out[row][3] = (0..3)
-            .map(|k| outer[row][k] * inner[k][3])
-            .sum::<f32>()
-            + outer[row][3];
     }
-    out
+
+    /// [`Pose::world_into`] into a new vector
+    pub fn world(&self, mdl: &Mdl) -> Vec<Mat3x4> {
+        let mut out = vec![math::IDENTITY; mdl.bones.len()];
+        self.world_into(mdl, &mut out);
+        out
+    }
+
+    /// [`Pose::skinning_into`] into a new vector
+    pub fn skinning(&self, mdl: &Mdl) -> Vec<Mat3x4> {
+        let mut out = vec![math::IDENTITY; mdl.bones.len()];
+        self.skinning_into(mdl, &mut out);
+        out
+    }
 }
 
-/// Source's `AngleQuaternion` for a `RadianEuler`: roll about X, then pitch, then yaw
-fn euler_to_quat(angles: Vec3) -> Quat {
-    let (sr, cr) = (angles[0] * 0.5).sin_cos();
-    let (sp, cp) = (angles[1] * 0.5).sin_cos();
-    let (sy, cy) = (angles[2] * 0.5).sin_cos();
-    [
-        sr * cp * cy - cr * sp * sy,
-        cr * sp * cy + sr * cp * sy,
-        cr * cp * sy - sr * sp * cy,
-        cr * cp * cy + sr * sp * sy,
-    ]
+/// Scratch bone buffers, the engine's `g_VectorPool`/`g_QuaternionPool`
+#[derive(Debug, Clone, Default)]
+pub(super) struct Spare(Vec<Vec<BoneTransform>>);
+
+impl Spare {
+    /// A buffer holding the rest pose
+    pub(super) fn take(&mut self, mdl: &Mdl) -> Vec<BoneTransform> {
+        let mut bones = self.0.pop().unwrap_or_default();
+        bones.clear();
+        bones.extend(mdl.bones.iter().map(BoneTransform::rest));
+        bones
+    }
+
+    pub(super) fn give(&mut self, bones: Vec<BoneTransform>) {
+        self.0.push(bones);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn accumulate(
+    mdl: &Mdl,
+    bones: &mut [BoneTransform],
+    spare: &mut Spare,
+    index: usize,
+    cycle: f32,
+    weight: f32,
+    parameters: &[f32],
+    depth: usize,
+) {
+    if depth > MAX_LAYER_DEPTH {
+        return;
+    }
+    let Some(sequence) = mdl.sequences.get(index) else {
+        return;
+    };
+    let weight = if weight.is_nan() { 0.0 } else { weight.clamp(0.0, 1.0) };
+
+    let mut layer = spare.take(mdl);
+    if calc_pose_single(mdl, sequence, cycle, parameters, &mut layer, spare) {
+        if sequence.flags.contains(AnimationFlags::LOCAL) {
+            add_layers(mdl, &mut layer, spare, sequence, cycle, 1.0, parameters, depth, true);
+        }
+        slerp_bones(sequence, bones, &layer, weight);
+    }
+    spare.give(layer);
+
+    add_layers(mdl, bones, spare, sequence, cycle, weight, parameters, depth, false);
+}
+
+/// `SlerpBones`: blends `layer` into `bones` by `s` times each bone's weight in the sequence
+fn slerp_bones(sequence: &Sequence, bones: &mut [BoneTransform], layer: &[BoneTransform], s: f32) {
+    if s <= 0.0 {
+        return;
+    }
+    
+    // todo: STUDIO_WORLD sequences blend in world space in the engine, here they blend like everything else
+    let delta = sequence.flags.contains(AnimationFlags::DELTA);
+    let post = sequence.flags.contains(AnimationFlags::POST);
+
+    for (bone, (slot, layer)) in bones.iter_mut().zip(layer).enumerate() {
+        let s2 = s * sequence.bone_weight(bone);
+        if s2 <= 0.0 {
+            continue;
+        }
+
+        if delta {
+            slot.rotation = if post {
+                math::multiply_scaled(slot.rotation, s2, layer.rotation)
+            } else {
+                math::scale_then_multiply(s2, layer.rotation, slot.rotation)
+            };
+            slot.position = [0, 1, 2].map(|axis| slot.position[axis] + layer.position[axis] * s2);
+        } else {
+            slot.rotation = math::slerp(layer.rotation, slot.rotation, 1.0 - s2);
+            slot.position = math::lerp(slot.position, layer.position, s2);
+        }
+    }
+}
+
+/// `AddSequenceLayers`, or `AddLocalLayers` when `local` is set
+#[allow(clippy::too_many_arguments)]
+fn add_layers(
+    mdl: &Mdl,
+    bones: &mut [BoneTransform],
+    spare: &mut Spare,
+    sequence: &Sequence,
+    cycle: f32,
+    weight: f32,
+    parameters: &[f32],
+    depth: usize,
+    local: bool,
+) {
+    for layer in &sequence.auto_layers {
+        if layer.flags.contains(AutoLayerFlags::LOCAL) != local {
+            continue;
+        }
+
+        let mut layer_cycle = cycle;
+        let mut layer_weight = weight;
+
+        if layer.start != layer.end {
+            // Local layers always ramp on the parent's cycle, the engine doesn't even look at the pose flag there
+            let by_pose = !local && layer.flags.contains(AutoLayerFlags::POSE);
+            let position = if by_pose {
+                layer
+                    .parameter
+                    .and_then(|index| parameter_value(mdl, index, parameters))
+                    .unwrap_or(0.0)
+            } else {
+                cycle
+            };
+            if position < layer.start || position >= layer.end {
+                continue;
+            }
+
+            let mut s = 1.0;
+            if position < layer.peak && layer.start != layer.peak {
+                s = (position - layer.start) / (layer.peak - layer.start);
+            } else if position > layer.tail && layer.end != layer.tail {
+                s = (layer.end - position) / (layer.end - layer.tail);
+            }
+            if layer.flags.contains(AutoLayerFlags::SPLINE) {
+                s = simple_spline(s).clamp(0.0, 1.0);
+            }
+
+            layer_weight = if layer.flags.contains(AutoLayerFlags::XFADE) && position > layer.tail {
+                (s * weight) / (1.0 - weight + s * weight)
+            } else if layer.flags.contains(AutoLayerFlags::NO_BLEND) {
+                s
+            } else {
+                weight * s
+            };
+
+            if !by_pose {
+                layer_cycle = (cycle - layer.start) / (layer.end - layer.start);
+            }
+        } else if !local && layer.start == 0.0 && layer.flags.contains(AutoLayerFlags::POSE) {
+            let Some(value) = layer
+                .parameter
+                .and_then(|index| parameter_value(mdl, index, parameters))
+            else {
+                continue;
+            };
+            let mut s = (value - layer.peak) / (layer.tail - layer.peak);
+            s = if s.is_nan() { 0.0 } else { s.clamp(0.0, 1.0) };
+            if layer.flags.contains(AutoLayerFlags::SPLINE) {
+                s = simple_spline(s).clamp(0.0, 1.0);
+            }
+            layer_weight = weight * s;
+        }
+
+        accumulate(mdl, bones, spare, layer.sequence, layer_cycle, layer_weight, parameters, depth + 1);
+    }
 }
