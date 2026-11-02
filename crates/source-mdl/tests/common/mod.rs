@@ -52,7 +52,7 @@ pub fn studio_fixture(version: i32) -> Fixture {
 }
 
 fn build_mdl(version: i32) -> Vec<u8> {
-    let mut bytes = vec![0; 240];
+    let mut bytes = vec![0; 408];
     bytes[0..4].copy_from_slice(b"IDST");
     write_i32(&mut bytes, 4, version);
     write_u32(&mut bytes, 8, CHECKSUM);
@@ -299,7 +299,7 @@ pub fn write_u32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
+pub fn write_f32(bytes: &mut [u8], offset: usize, value: f32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
@@ -308,31 +308,31 @@ fn write_fixed(bytes: &mut [u8], offset: usize, length: usize, value: &[u8]) {
     bytes[offset..offset + value.len()].copy_from_slice(value);
 }
 
-fn push_zeros(bytes: &mut Vec<u8>, length: usize) -> usize {
+pub fn push_zeros(bytes: &mut Vec<u8>, length: usize) -> usize {
     let offset = bytes.len();
     bytes.resize(offset + length, 0);
     offset
 }
 
-fn push_c_string(bytes: &mut Vec<u8>, value: &[u8]) -> usize {
+pub fn push_c_string(bytes: &mut Vec<u8>, value: &[u8]) -> usize {
     let offset = bytes.len();
     bytes.extend_from_slice(value);
     bytes.push(0);
     offset
 }
 
-fn push_i16(bytes: &mut Vec<u8>, value: i16) {
+pub fn push_i16(bytes: &mut Vec<u8>, value: i16) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_u16(bytes: &mut Vec<u8>, value: u16) {
+pub fn push_u16(bytes: &mut Vec<u8>, value: u16) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_i32(bytes: &mut Vec<u8>, value: i32) {
+pub fn push_i32(bytes: &mut Vec<u8>, value: i32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }
 
-fn push_f32(bytes: &mut Vec<u8>, value: f32) {
+pub fn push_f32(bytes: &mut Vec<u8>, value: f32) {
     bytes.extend_from_slice(&value.to_le_bytes());
 }

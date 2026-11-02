@@ -1,6 +1,7 @@
 mod common;
 
-use common::{mdl_header, read_i32, studio_fixture, write_i32, write_section};
+use common::{mdl_header, read_i32, studio_fixture, write_i16, write_i32, write_section};
+use source_mdl::animation::AnimationSection;
 use source_mdl::{GeometryOptions, Mdl, StudioModel, Vtx, Vvd};
 
 #[test]
@@ -153,16 +154,24 @@ fn malformed_animation_tracks_do_not_block_the_model() {
 
     // One mstudioanimdesc_t with a single frame and its track right after it
     let animation = mdl.len();
-    mdl.resize(animation + 104, 0);
+    mdl.resize(animation + 112, 0);
     write_section(&mut mdl, mdl_header::ANIMATIONS, 1, animation);
     write_i32(&mut mdl, animation + 16, 1); // numframes
     write_i32(&mut mdl, animation + 56, 100); // animindex
-    mdl[animation + 100] = 9; // track bone, but the model has a single bone
     let length = mdl.len() as i32;
     write_i32(&mut mdl, mdl_header::LENGTH, length);
 
+    // A track bone past the skeleton ends the list, like the engine's walk over it
+    mdl[animation + 100] = 9;
     let parsed = Mdl::from_bytes(&mdl).unwrap();
-    assert!(parsed.animations[0].tracks.is_empty());
-    assert_eq!(parsed.animations[0].unsupported, Some("malformed animation tracks"));
+    assert_eq!(parsed.animations[0].sections, [AnimationSection::Tracks(Vec::new())]);
+
+    // An animated position whose value block covers no frames
+    mdl[animation + 100] = 0;
+    mdl[animation + 101] = 0x04;
+    write_i16(&mut mdl, animation + 104, 6);
+    mdl[animation + 110] = 1; // valid 1, total 0
+    let parsed = Mdl::from_bytes(&mdl).unwrap();
+    assert_eq!(parsed.animations[0].sections, [AnimationSection::Unsupported("malformed animation data".to_string())]);
     assert!(StudioModel::from_bytes(&mdl, &fixture.vvd, &fixture.vtx).is_ok());
 }
